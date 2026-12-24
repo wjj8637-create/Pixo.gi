@@ -97,6 +97,15 @@ class VeoGenerationWorker(
                 )
                 return Result.retry()
             }
+            if (runAttemptCount < MAX_RETRIES) {
+                setProgress(workDataOf(KEY_STATUS to "سيُعاد الاتصال بخدمة Veo تلقائياً."))
+                VideoExportNotifier.show(
+                    applicationContext,
+                    "سيُستأنف إنشاء الفيديو",
+                    "تعذر الاتصال مؤقتاً؛ ستُعاد المحاولة.",
+                )
+                return Result.retry()
+            }
             VideoExportNotifier.show(applicationContext, "فشل إنشاء الفيديو", message)
             Result.failure(workDataOf(KEY_ERROR to message.take(MAX_ERROR_LENGTH)))
         } catch (exception: Exception) {
@@ -134,6 +143,7 @@ class VeoGenerationWorker(
         const val KEY_STATUS = "status"
         const val KEY_ERROR = "error"
         const val GENERATION_NOTIFICATION_ID = 4102
+        private const val MAX_RETRIES = 3
         private const val MAX_ERROR_LENGTH = 2_000
     }
 }

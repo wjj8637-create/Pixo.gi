@@ -134,8 +134,8 @@ async function route(request, response) {
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
     const aspectRatio = body.aspectRatio;
     const resolution = body.resolution;
-    if (!prompt || prompt.length > 5_000) {
-      throw Object.assign(new Error("Prompt must contain between 1 and 5000 characters."), { status: 400 });
+    if (!prompt || prompt.length > 2_000) {
+      throw Object.assign(new Error("Prompt must contain between 1 and 2000 characters."), { status: 400 });
     }
     if (!["16:9", "9:16"].includes(aspectRatio) || !["720p", "1080p"].includes(resolution)) {
       throw Object.assign(new Error("Unsupported aspect ratio or resolution."), { status: 400 });

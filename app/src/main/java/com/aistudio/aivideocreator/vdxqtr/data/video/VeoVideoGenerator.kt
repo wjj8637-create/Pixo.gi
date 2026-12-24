@@ -46,7 +46,7 @@ class VeoVideoGenerator(private val context: Context) {
         onOperationCreated: (String) -> Unit = {},
     ): File {
         require(prompt.isNotBlank()) { "اكتب وصف الفيديو المطلوب." }
-        require(prompt.length <= MAX_PROMPT_LENGTH) { "يجب ألا يتجاوز وصف الفيديو 5000 حرف." }
+        require(prompt.length <= MAX_PROMPT_LENGTH) { "يجب ألا يتجاوز وصف الفيديو 2000 حرف." }
         require(aspectRatio in setOf("16:9", "9:16")) { "نسبة أبعاد الفيديو غير مدعومة." }
         require(resolution in setOf("720p", "1080p")) {
             "يدعم Veo التوليد الأصلي بدقة 720p أو 1080p."
@@ -61,7 +61,8 @@ class VeoVideoGenerator(private val context: Context) {
                 BuildConfig.FIREBASE_PROJECT_ID.isNotBlank(),
         ) { "إعداد Firebase App Check غير مكتمل لهذا الإصدار." }
 
-        val operationName = existingOperationName ?: withContext(Dispatchers.IO) {
+        val resumeOperationName = existingOperationName?.takeIf { isValidOperationName(it) }
+        val operationName = resumeOperationName ?: withContext(Dispatchers.IO) {
             requestJson(
                 "$baseUrl/v1/videos",
                 JSONObject()
@@ -179,6 +180,10 @@ class VeoVideoGenerator(private val context: Context) {
 
     private fun encode(value: String): String =
         URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    private fun isValidOperationName(name: String): Boolean =
+        Regex("""^(?:models/veo-3\.1-generate-preview/)?operations/[A-Za-z0-9_-]+$""")
+            .matches(name)
 
     private fun isLocalDebugUrl(url: String): Boolean =
         BuildConfig.DEBUG &&
