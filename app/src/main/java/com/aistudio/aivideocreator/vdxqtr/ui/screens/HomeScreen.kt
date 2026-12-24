@@ -46,6 +46,7 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.Constraints
+import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
@@ -66,6 +67,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 private val STUDIO_SECTIONS = listOf(
     "مشاريع عامة",
@@ -91,6 +93,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val aiRepository = AiRepository(application)
     private val videoRepository = VideoEditorRepository(application)
     private val workManager = WorkManager.getInstance(application)
+    private val backgroundWorkPreferences =
+        application.getSharedPreferences("pixo_background_work", Application.MODE_PRIVATE)
     private val workInfoObservers =
         mutableListOf<Pair<LiveData<List<WorkInfo>>, Observer<List<WorkInfo>>>>()
     private val mutableUiState = MutableStateFlow<HomeUiState>(HomeUiState.Loading)
@@ -212,9 +216,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
             .setConstraints(networkConstraint())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, RETRY_DELAY_SECONDS, TimeUnit.SECONDS)
             .addTag(VEO_WORK_NAME)
             .build()
         workManager.enqueueUniqueWork(VEO_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        backgroundWorkPreferences.edit()
+            .putString(LATEST_VEO_WORK_ID, request.id.toString())
+            .apply()
         mutableVideoGenerationState.value = VideoGenerationUiState(
             isGenerating = true,
             status = "أُضيف إنشاء الفيديو إلى المهام الخلفية.",
@@ -237,12 +245,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     VideoExportWorker.KEY_ASPECT_RATIO to current.aspectRatio,
                 ),
             )
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, RETRY_DELAY_SECONDS, TimeUnit.SECONDS)
             .addTag(EXPORT_WORK_NAME)
             .build()
         workManager.enqueueUniqueWork(EXPORT_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        backgroundWorkPreferences.edit()
+            .putString(LATEST_EXPORT_WORK_ID, request.id.toString())
+            .apply()
         mutableVideoState.value = current.copy(
             isExporting = true,
             error = null,
+            status = "بدأ تصدير الفيديو في الخلفية.",
             exportedUri = null,
         )
     }
@@ -314,18 +327,30 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun observeBackgroundWork() {
-        observeUniqueWork(VEO_WORK_NAME) { work ->
+        observeUniqueWork(VEO_WORK_NAME, LATEST_VEO_WORK_ID) { work ->
             viewModelScope.launch { updateVideoGenerationState(work) }
         }
-        observeUniqueWork(EXPORT_WORK_NAME) { work ->
+        observeUniqueWork(EXPORT_WORK_NAME, LATEST_EXPORT_WORK_ID) { work ->
             viewModelScope.launch { updateExportState(work) }
         }
     }
 
-    private fun observeUniqueWork(name: String, onWorkInfo: (WorkInfo) -> Unit) {
+    private fun observeUniqueWork(
+        name: String,
+        latestWorkKey: String,
+        onWorkInfo: (WorkInfo) -> Unit,
+    ) {
         val liveData = workManager.getWorkInfosForUniqueWorkLiveData(name)
         val observer = Observer<List<WorkInfo>> { workInfos ->
-            workInfos.firstOrNull()?.let(onWorkInfo)
+            val activeWork = workInfos.firstOrNull { work ->
+                work.state == WorkInfo.State.ENQUEUED ||
+                    work.state == WorkInfo.State.BLOCKED ||
+                    work.state == WorkInfo.State.RUNNING
+            }
+            val latestId = backgroundWorkPreferences.getString(latestWorkKey, null)
+            val latestWork = latestId
+                ?.let { id -> workInfos.firstOrNull { it.id.toString() == id } }
+            (activeWork ?: latestWork ?: workInfos.lastOrNull())?.let(onWorkInfo)
         }
         liveData.observeForever(observer)
         workInfoObservers += liveData to observer
@@ -334,7 +359,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun updateVideoGenerationState(work: WorkInfo) {
         val current = mutableVideoGenerationState.value
         when (work.state) {
-            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
+                mutableVideoGenerationState.value = current.copy(
+                    isGenerating = true,
+                    status = "المهمة محفوظة بالخلفية وتنتظر الاتصال أو موارد الجهاز؛ ستستأنف تلقائياً.",
+                    error = null,
+                )
+            }
+            WorkInfo.State.RUNNING -> {
                 mutableVideoGenerationState.value = current.copy(
                     isGenerating = true,
                     status = work.progress.getString(VeoGenerationWorker.KEY_STATUS)
@@ -373,9 +405,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun updateExportState(work: WorkInfo) {
         when (work.state) {
-            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
                 mutableVideoState.value = mutableVideoState.value.copy(
                     isExporting = true,
+                    status = "المهمة محفوظة بالخلفية وتنتظر الموارد؛ ستبدأ تلقائياً.",
+                    error = null,
+                )
+            }
+            WorkInfo.State.RUNNING -> {
+                mutableVideoState.value = mutableVideoState.value.copy(
+                    isExporting = true,
+                    status = work.progress.getString(VideoExportWorker.KEY_STATUS)
+                        ?: "يجري تصدير الفيديو في الخلفية…",
                     error = null,
                 )
             }
@@ -384,6 +425,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     ?.let { Uri.parse(it) }
                 mutableVideoState.value = mutableVideoState.value.copy(
                     isExporting = false,
+                    status = null,
                     exportedUri = uri,
                     library = withContext(Dispatchers.IO) { videoRepository.listLibrary() },
                 )
@@ -391,6 +433,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
                 mutableVideoState.value = mutableVideoState.value.copy(
                     isExporting = false,
+                    status = null,
                     error = work.outputData.getString(VideoExportWorker.KEY_ERROR)
                         ?: "تعذر تصدير الفيديو.",
                 )
@@ -416,6 +459,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val EXPORT_WORK_NAME = "pixo_video_export"
         const val MAX_VEO_PROMPT_LENGTH = 2_000
         const val MAX_TITLE_LENGTH = 500
+        const val RETRY_DELAY_SECONDS = 30L
+        const val LATEST_VEO_WORK_ID = "latest_veo_work_id"
+        const val LATEST_EXPORT_WORK_ID = "latest_export_work_id"
     }
 
     fun saveProject(
@@ -477,6 +523,7 @@ data class VideoEditorUiState(
     val aspectRatio: String = "9:16",
     val isLoading: Boolean = false,
     val isExporting: Boolean = false,
+    val status: String? = null,
     val exportedUri: Uri? = null,
     val error: String? = null,
 )
@@ -838,6 +885,7 @@ private fun VideoEditorCard(
                     }
                     Text(if (state.isExporting) "جارٍ تصدير الفيديو…" else "قص وتصدير MP4")
                 }
+                state.status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
             state.error?.let { error ->
                 Text(error, color = MaterialTheme.colorScheme.error)

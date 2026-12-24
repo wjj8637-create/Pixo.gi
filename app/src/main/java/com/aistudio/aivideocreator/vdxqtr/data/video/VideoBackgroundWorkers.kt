@@ -88,6 +88,15 @@ class VeoGenerationWorker(
             throw exception
         } catch (exception: IOException) {
             val message = exception.message ?: "تعذر الاتصال بخدمة Veo."
+            if (preferences.contains(operationKey)) {
+                setProgress(workDataOf(KEY_STATUS to "انقطع الاتصال؛ ستُستأنف العملية تلقائياً."))
+                VideoExportNotifier.show(
+                    applicationContext,
+                    "سيُستأنف إنشاء الفيديو",
+                    "انقطع الاتصال مؤقتاً؛ ستُعاد المحاولة دون بدء توليد جديد.",
+                )
+                return Result.retry()
+            }
             VideoExportNotifier.show(applicationContext, "فشل إنشاء الفيديو", message)
             Result.failure(workDataOf(KEY_ERROR to message.take(MAX_ERROR_LENGTH)))
         } catch (exception: Exception) {
@@ -149,6 +158,7 @@ class VideoExportWorker(
         val music = inputData.getString(KEY_MUSIC)?.let { Uri.parse(it) }
         return try {
             setForeground(foregroundInfo("جارٍ قص الفيديو وتصديره…"))
+            setProgress(workDataOf(KEY_STATUS to "يجري تصدير الفيديو في الخلفية…"))
             val repository = VideoEditorRepository(applicationContext)
             val renderer = LayeredVideoRenderer(applicationContext, repository)
             val result = renderer.render(
@@ -171,6 +181,19 @@ class VideoExportWorker(
             Result.success(workDataOf(KEY_EXPORTED_URI to result.toString()))
         } catch (exception: CancellationException) {
             throw exception
+        } catch (exception: IOException) {
+            val message = exception.message ?: "انقطع الاتصال أثناء تصدير الفيديو."
+            if (runAttemptCount < MAX_RETRIES) {
+                setProgress(workDataOf(KEY_STATUS to "انقطع الاتصال؛ ستُعاد محاولة التصدير."))
+                VideoExportNotifier.show(
+                    applicationContext,
+                    "سيُستأنف تصدير الفيديو",
+                    "حدث انقطاع مؤقت؛ ستُعاد محاولة التصدير.",
+                )
+                return Result.retry()
+            }
+            VideoExportNotifier.show(applicationContext, "تعذر تصدير الفيديو", message)
+            Result.failure(workDataOf(KEY_ERROR to message.take(MAX_ERROR_LENGTH)))
         } catch (exception: Exception) {
             val message = exception.message ?: "تعذر تصدير الفيديو."
             VideoExportNotifier.show(applicationContext, "تعذر تصدير الفيديو", message)
@@ -188,7 +211,11 @@ class VideoExportWorker(
             ForegroundInfo(
                 EXPORT_NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                if (android.os.Build.VERSION.SDK_INT >= 35) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                },
             )
         } else {
             ForegroundInfo(EXPORT_NOTIFICATION_ID, notification)
@@ -204,8 +231,10 @@ class VideoExportWorker(
         const val KEY_RESOLUTION = "export_resolution"
         const val KEY_ASPECT_RATIO = "export_aspect_ratio"
         const val KEY_EXPORTED_URI = "exported_uri"
+        const val KEY_STATUS = "status"
         const val KEY_ERROR = "error"
         const val EXPORT_NOTIFICATION_ID = 4103
+        private const val MAX_RETRIES = 3
         private const val MAX_ERROR_LENGTH = 2_000
     }
 }

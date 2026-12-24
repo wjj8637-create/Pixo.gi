@@ -17,6 +17,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+class RetryableVeoException(message: String, cause: Throwable? = null) :
+    java.io.IOException(message, cause)
+
 class VeoVideoGenerator(private val context: Context) {
     private val firebaseAppCheck by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val options = FirebaseOptions.Builder()
@@ -112,6 +115,14 @@ class VeoVideoGenerator(private val context: Context) {
             val responseCode = connection.responseCode
             if (responseCode !in 200..299) {
                 val message = readError(connection)
+                if (
+                    responseCode == 408 || responseCode == 409 ||
+                    responseCode == 429 || responseCode >= 500
+                ) {
+                    throw RetryableVeoException(
+                        "تعذر تنزيل الفيديو مؤقتاً ($responseCode): $message",
+                    )
+                }
                 throw IllegalStateException("تعذر تنزيل فيديو Veo ($responseCode): $message")
             }
             connection.inputStream.use { input ->
@@ -131,7 +142,7 @@ class VeoVideoGenerator(private val context: Context) {
         (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = if (hasBody) "POST" else "GET"
             connectTimeout = 30_000
-            readTimeout = if (url.contains("/download")) 0 else 60_000
+            readTimeout = if (url.contains("/download")) VIDEO_READ_TIMEOUT_MS else 60_000
             if (hasBody) doOutput = true
         }
 
@@ -147,6 +158,9 @@ class VeoVideoGenerator(private val context: Context) {
                 .getOrNull()
                 .orEmpty()
                 .ifBlank { response }
+            if (code == 408 || code == 409 || code == 429 || code >= 500) {
+                throw RetryableVeoException("فشل اتصال Veo مؤقتاً ($code): $message")
+            }
             throw IllegalStateException("فشل طلب Veo ($code): $message")
         }
         return response
@@ -175,5 +189,6 @@ class VeoVideoGenerator(private val context: Context) {
         const val APP_CHECK_TIMEOUT_SECONDS = 30L
         const val MAX_PROMPT_LENGTH = 2_000
         const val POLL_INTERVAL_MS = 10_000L
+        const val VIDEO_READ_TIMEOUT_MS = 120_000
     }
 }

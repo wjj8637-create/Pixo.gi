@@ -82,5 +82,7 @@ to be completed in Play Console.
 ## Background processing
 
 Veo generation and video export use persistent long-running WorkManager jobs with
-foreground notifications. They continue if the activity is closed; Android can
+foreground notifications. Veo uses the data-sync service type; video export uses
+the media-processing type on Android 15+ and falls back to data-sync on older
+versions. Work resumes after ordinary process/network interruption; Android can
 still stop work if the user force-stops the app or revokes required permissions.
