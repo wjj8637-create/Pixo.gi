@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -44,6 +45,19 @@ import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+private val STUDIO_SECTIONS = listOf(
+    "مشاريع عامة",
+    "كتابة السيناريو",
+    "بناء الشخصيات",
+    "وثائقيات",
+    "أفلام قصيرة",
+    "إعلانات",
+    "محتوى اجتماعي",
+    "تعليم",
+    "بودكاست",
+    "قصص",
+)
 
 sealed interface HomeUiState {
     data object Loading : HomeUiState
@@ -84,7 +98,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         aiRepository.saveConfig(provider, apiKey, endpoint)
     }
 
-    fun generate(prompt: String, aspectRatio: String, tier: String) {
+    fun selectAiProvider(provider: AiProvider) {
+        mutableAiProvider.value = provider
+        mutableAiKey.value = aiRepository.loadApiKey(provider)
+        aiRepository.saveConfig(provider, mutableAiKey.value, mutableAiEndpoint.value)
+    }
+
+    fun generate(prompt: String, aspectRatio: String, tier: String, category: String) {
         if (prompt.isBlank()) {
             mutableAiError.value = "أدخل وصفاً للمشروع قبل تشغيل الذكاء الاصطناعي."
             return
@@ -94,7 +114,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             mutableAiError.value = ""
             try {
                 val enhancedPrompt =
-                    "$prompt\nالأبعاد: $aspectRatio\nالمستوى الإبداعي: $tier"
+                            "$prompt\nنوع القسم: $category\nالأبعاد: $aspectRatio\nالمستوى الإبداعي: $tier"
                 val result = aiRepository.generate(
                     enhancedPrompt,
                     mutableAiProvider.value,
@@ -135,13 +155,23 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         prompt: String,
         aspectRatio: String,
         tier: String,
+        category: String,
+        generatedContent: String,
     ): Boolean {
         if (title.trim().isEmpty() || prompt.trim().isEmpty()) {
             mutableUiState.value = HomeUiState.Error("أدخل عنواناً ووصفاً للمشروع.")
             return false
         }
         return try {
-            repository.saveProject(id, title, prompt, aspectRatio, tier)
+            repository.saveProject(
+                id,
+                title,
+                prompt,
+                aspectRatio,
+                tier,
+                category,
+                generatedContent,
+            )
             load()
             true
         } catch (exception: IOException) {
@@ -218,6 +248,7 @@ fun HomeScreen(
                         aiError = aiError,
                         generatedText = generatedText,
                         onSaveAiConfig = viewModel::saveAiConfig,
+                        onSelectAiProvider = viewModel::selectAiProvider,
                         onGenerate = viewModel::generate,
                     )
                 }
@@ -252,7 +283,7 @@ private fun HomeMessageCard(
 @Composable
 private fun StudioWorkspace(
     projects: List<PixoProject>,
-    onSave: (String?, String, String, String, String) -> Boolean,
+    onSave: (String?, String, String, String, String, String, String) -> Boolean,
     onDelete: (String) -> Unit,
     aiProvider: AiProvider,
     aiKey: String,
@@ -261,13 +292,15 @@ private fun StudioWorkspace(
     aiError: String,
     generatedText: String,
     onSaveAiConfig: (AiProvider, String, String) -> Unit,
-    onGenerate: (String, String, String) -> Unit,
+    onSelectAiProvider: (AiProvider) -> Unit,
+    onGenerate: (String, String, String, String) -> Unit,
 ) {
     var editingId by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
     var aspectRatio by remember { mutableStateOf("9:16") }
     var tier by remember { mutableStateOf("Fast") }
+    var category by remember { mutableStateOf(STUDIO_SECTIONS.first()) }
     var statusMessage by remember { mutableStateOf("") }
     var selectedProvider by remember(aiProvider) { mutableStateOf(aiProvider) }
     var apiKey by remember(aiKey) { mutableStateOf(aiKey) }
@@ -309,13 +342,23 @@ private fun StudioWorkspace(
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 4,
                     )
+                    Text("القسم", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(STUDIO_SECTIONS) { option ->
+                            AssistChip(
+                                onClick = { category = option },
+                                label = { Text(option) },
+                            )
+                        }
+                    }
                     Text("مزود الذكاء الاصطناعي", style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AiProvider.entries.forEach { provider ->
                             AssistChip(
                                 onClick = {
                                     selectedProvider = provider
-                                    onSaveAiConfig(provider, apiKey, customEndpoint)
+                                    onSelectAiProvider(provider)
+                                    apiKey = ""
                                 },
                                 label = { Text(provider.label) },
                             )
@@ -350,7 +393,7 @@ private fun StudioWorkspace(
                     Button(
                         onClick = {
                             onSaveAiConfig(selectedProvider, apiKey, customEndpoint)
-                            onGenerate(prompt, aspectRatio, tier)
+                            onGenerate(prompt, aspectRatio, tier, category)
                         },
                         enabled = !aiLoading,
                         modifier = Modifier.fillMaxWidth(),
@@ -404,7 +447,15 @@ private fun StudioWorkspace(
                     }
                     Button(
                         onClick = {
-                            val saved = onSave(editingId, title, prompt, aspectRatio, tier)
+                            val saved = onSave(
+                                editingId,
+                                title,
+                                prompt,
+                                aspectRatio,
+                                tier,
+                                category,
+                                generatedText,
+                            )
                             statusMessage =
                                 if (saved) "تم حفظ المشروع محلياً." else "تعذر حفظ المشروع."
                             if (saved) {
@@ -447,7 +498,15 @@ private fun StudioWorkspace(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(project.title, fontWeight = FontWeight.Bold)
+                        Text(project.category, style = MaterialTheme.typography.labelMedium)
                         Text(project.prompt)
+                        if (project.generatedContent.isNotBlank()) {
+                            Text(
+                                project.generatedContent,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 5,
+                            )
+                        }
                         Text(
                             "${project.aspectRatio} · GI ${project.tier}",
                             style = MaterialTheme.typography.bodySmall,
@@ -459,6 +518,7 @@ private fun StudioWorkspace(
                                 prompt = project.prompt
                                 aspectRatio = project.aspectRatio
                                 tier = project.tier
+                                category = project.category
                             }) {
                                 Text("فتح")
                             }

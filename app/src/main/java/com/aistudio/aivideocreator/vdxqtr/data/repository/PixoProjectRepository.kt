@@ -11,6 +11,8 @@ data class PixoProject(
     val prompt: String,
     val aspectRatio: String,
     val tier: String,
+    val category: String,
+    val generatedContent: String,
     val updatedAt: Long,
 )
 
@@ -27,6 +29,8 @@ class PixoProjectRepository(context: Context) {
         prompt: String,
         aspectRatio: String,
         tier: String,
+        category: String,
+        generatedContent: String,
     ): PixoProject {
         val projectId = id?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
         val project = PixoProject(
@@ -35,6 +39,8 @@ class PixoProjectRepository(context: Context) {
             prompt = prompt.trim(),
             aspectRatio = aspectRatio,
             tier = tier,
+            category = category,
+            generatedContent = generatedContent,
             updatedAt = System.currentTimeMillis(),
         )
         val json = JSONObject()
@@ -43,6 +49,8 @@ class PixoProjectRepository(context: Context) {
             .put("prompt", project.prompt)
             .put("aspectRatio", project.aspectRatio)
             .put("tier", project.tier)
+            .put("category", project.category)
+            .put("generatedContent", project.generatedContent)
             .put("updatedAt", project.updatedAt)
         val target = projectFile(project.id)
         val temporary = File(projectsDirectory, "${project.id}.tmp")
@@ -72,6 +80,8 @@ class PixoProjectRepository(context: Context) {
                     prompt = json.optString("prompt"),
                     aspectRatio = json.optString("aspectRatio"),
                     tier = json.optString("tier"),
+                    category = json.optString("category", "عام"),
+                    generatedContent = json.optString("generatedContent"),
                     updatedAt = json.optLong("updatedAt"),
                 )
             } catch (exception: Exception) {

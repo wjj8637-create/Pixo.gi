@@ -1,6 +1,8 @@
 package com.aistudio.aivideocreator.vdxqtr.data.ai
 
 import android.content.Context
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -21,7 +23,15 @@ data class AiResult(
 )
 
 class AiRepository(context: Context) {
-    private val preferences = context.getSharedPreferences("pixo_ai", Context.MODE_PRIVATE)
+    private val preferences = EncryptedSharedPreferences.create(
+        context,
+        "pixo_ai",
+        MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
 
     fun saveConfig(provider: AiProvider, apiKey: String, customEndpoint: String) {
         preferences.edit()
@@ -41,6 +51,9 @@ class AiRepository(context: Context) {
         val endpoint = preferences.getString("custom_endpoint", "") ?: ""
         return Triple(provider, apiKey, endpoint)
     }
+
+    fun loadApiKey(provider: AiProvider): String =
+        preferences.getString("api_key_${provider.name}", "") ?: ""
 
     suspend fun generate(
         prompt: String,
@@ -88,6 +101,10 @@ class AiRepository(context: Context) {
                     if (customEndpoint.isBlank()) {
                         throw IllegalArgumentException("أدخل عنوان واجهة API المخصصة.")
                     }
+                    val url = URL(customEndpoint)
+                    if (url.protocol != "https" && url.host !in setOf("localhost", "127.0.0.1")) {
+                        throw IllegalArgumentException("يجب أن يستخدم عنوان API اتصال HTTPS آمناً.")
+                    }
                     AiRequest(
                         customEndpoint,
                         "POST",
@@ -120,8 +137,27 @@ class AiRepository(context: Context) {
             }
         }
 
-    private fun enhancedPrompt(prompt: String): String =
-        "أنشئ مشروعا إبداعياً عربياً متكاملاً وواضحاً: السيناريو، اللقطات، الإيقاع، النص، والهوية البصرية. الوصف المطلوب: $prompt"
+    private fun enhancedPrompt(prompt: String): String {
+        val instruction = when {
+            prompt.contains("بناء الشخصيات") ->
+                "أنشئ ملف شخصية متكاملاً: الاسم والخلفية والدوافع والسمات والعيوب والقوس الدرامي والعلاقات والملابس والألوان وطريقة الكلام، مع وصف بصري ثابت قابل للاستخدام عبر المشاهد."
+            prompt.contains("وثائقي") ->
+                "أنشئ مخططاً وثائقياً موثق البنية: الفكرة، زاوية المعالجة، أسئلة البحث، تسلسل الفصول، المقابلات واللقطات المقترحة، مع التنبيه إلى التحقق من الحقائق وعدم اختلاق مصادر."
+            prompt.contains("إعلان") ->
+                "أنشئ فكرة إعلان عملية تشمل الجمهور المستهدف والرسالة والسيناريو واللقطات والدعوة إلى الإجراء."
+            prompt.contains("بودكاست") ->
+                "أنشئ خطة حلقة بودكاست تشمل العنوان والهدف والجمهور والافتتاحية والمحاور والأسئلة والانتقالات والخاتمة."
+            prompt.contains("تعليم") ->
+                "أنشئ درساً مصوراً مناسباً للمستوى المحدد: أهداف تعلم، شرح متدرج، أمثلة، مشاهد ووسائل بصرية، وأسئلة للتحقق من الفهم."
+            prompt.contains("محتوى اجتماعي") ->
+                "أنشئ محتوى قصيراً مناسباً للمنصات الاجتماعية مع خطاف افتتاحي ونص موجز وتسلسل لقطات ودعوة تفاعل."
+            prompt.contains("كتابة السيناريو") ->
+                "اكتب معالجة وسيناريو منظمين يتضمنان الفكرة والشخصيات والمشاهد والحوار والإيقاع ونهاية واضحة."
+            else ->
+                "أنشئ مشروعاً إبداعياً عربياً متكاملاً وواضحاً: السيناريو، اللقطات، الإيقاع، النص، والهوية البصرية."
+        }
+        return "$instruction الوصف المطلوب: $prompt"
+    }
 
     private fun parseResponse(provider: AiProvider, response: String): String {
         val json = JSONObject(response)
