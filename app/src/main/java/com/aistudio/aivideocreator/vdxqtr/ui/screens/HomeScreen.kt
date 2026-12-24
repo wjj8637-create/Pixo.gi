@@ -50,6 +50,8 @@ import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProject
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProjectRepository
 import com.aistudio.aivideocreator.vdxqtr.data.video.VideoEditorRepository
 import com.aistudio.aivideocreator.vdxqtr.data.video.VideoExportNotifier
+import com.aistudio.aivideocreator.vdxqtr.data.video.LayeredVideoRenderer
+import com.aistudio.aivideocreator.vdxqtr.data.video.VeoVideoGenerator
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,6 +82,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = PixoProjectRepository(application)
     private val aiRepository = AiRepository(application)
     private val videoRepository = VideoEditorRepository(application)
+    private val videoRenderer = LayeredVideoRenderer(application, videoRepository)
+    private val veoVideoGenerator = VeoVideoGenerator(application)
     private val mutableUiState = MutableStateFlow<HomeUiState>(HomeUiState.Loading)
     val uiState = mutableUiState.asStateFlow()
     private val mutableAiProvider = MutableStateFlow(AiProvider.GEMINI)
@@ -96,26 +100,44 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val aiError = mutableAiError.asStateFlow()
     private val mutableVideoState = MutableStateFlow(VideoEditorUiState())
     val videoState = mutableVideoState.asStateFlow()
+    private val mutableVideoGenerationState = MutableStateFlow(VideoGenerationUiState())
+    val videoGenerationState = mutableVideoGenerationState.asStateFlow()
+
+    init {
+        refreshVideoLibrary()
+    }
+
+    fun refreshVideoLibrary() {
+        viewModelScope.launch {
+            val videos = withContext(Dispatchers.IO) { videoRepository.listLibrary() }
+            mutableVideoState.value = mutableVideoState.value.copy(library = videos)
+        }
+    }
 
     fun selectVideo(uri: Uri) {
         viewModelScope.launch {
-            mutableVideoState.value = VideoEditorUiState(
+            val current = mutableVideoState.value
+            mutableVideoState.value = current.copy(
                 selectedUri = uri,
                 isLoading = true,
+                error = null,
             )
             try {
                 val duration = withContext(Dispatchers.IO) {
                     videoRepository.durationMs(uri)
                 }
                 if (duration <= 0) throw IllegalArgumentException("مدة الفيديو غير صالحة.")
-                mutableVideoState.value = VideoEditorUiState(
+                mutableVideoState.value = current.copy(
                     selectedUri = uri,
                     durationMs = duration,
+                    startMs = 0,
                     endMs = duration,
+                    isLoading = false,
                 )
             } catch (exception: Exception) {
-                mutableVideoState.value = VideoEditorUiState(
+                mutableVideoState.value = current.copy(
                     selectedUri = uri,
+                    isLoading = false,
                     error = exception.message ?: "تعذر فتح الفيديو.",
                 )
             }
@@ -133,6 +155,96 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateVideoLayer(
+        titleText: String,
+        musicUri: Uri?,
+        resolution: String,
+        aspectRatio: String,
+    ) {
+        mutableVideoState.value = mutableVideoState.value.copy(
+            titleText = titleText,
+            musicUri = musicUri,
+            resolution = resolution,
+            aspectRatio = aspectRatio,
+            exportedUri = null,
+        )
+    }
+
+    fun generateVideo(prompt: String, aspectRatio: String, resolution: String) {
+        if (mutableAiProvider.value != AiProvider.GEMINI) {
+            mutableVideoGenerationState.value = VideoGenerationUiState(
+                error = "اختر Google Gemini وأدخل مفتاحه لتوليد الفيديو عبر Veo.",
+            )
+            return
+        }
+        val apiKey = mutableAiKey.value
+        if (apiKey.isBlank()) {
+            mutableVideoGenerationState.value = VideoGenerationUiState(
+                error = "أدخل مفتاح Gemini صالحاً قبل توليد الفيديو.",
+            )
+            return
+        }
+        viewModelScope.launch {
+            mutableVideoGenerationState.value = VideoGenerationUiState(
+                isGenerating = true,
+                status = "جارٍ إعداد طلب Veo…",
+            )
+            VideoExportNotifier.show(
+                getApplication(),
+                "بدأ إنشاء فيديو",
+                "يجري Veo إنشاء الفيديو. قد يستغرق ذلك عدة دقائق.",
+            )
+            try {
+                val generatedFile = veoVideoGenerator.generate(
+                    apiKey = apiKey,
+                    prompt = prompt,
+                    aspectRatio = aspectRatio,
+                    resolution = if (resolution == "1080p") "1080p" else "720p",
+                    onStatus = { status ->
+                        mutableVideoGenerationState.value =
+                            mutableVideoGenerationState.value.copy(status = status)
+                    },
+                )
+                try {
+                    val generatedUri = withContext(Dispatchers.IO) {
+                        videoRepository.saveToLibrary(generatedFile)
+                    }
+                    generatedFile.delete()
+                    val duration = withContext(Dispatchers.IO) {
+                        videoRepository.durationMs(generatedUri)
+                    }
+                    val videos = withContext(Dispatchers.IO) {
+                        videoRepository.listLibrary()
+                    }
+                    mutableVideoState.value = mutableVideoState.value.copy(
+                        selectedUri = generatedUri,
+                        durationMs = duration,
+                        startMs = 0,
+                        endMs = duration,
+                        library = videos,
+                        exportedUri = generatedUri,
+                        error = null,
+                    )
+                    mutableVideoGenerationState.value = VideoGenerationUiState(
+                        resultUri = generatedUri,
+                        status = "اكتمل الفيديو وأُضيف إلى المكتبة.",
+                    )
+                    VideoExportNotifier.show(
+                        getApplication(),
+                        "اكتمل إنشاء الفيديو",
+                        "تم حفظ فيديو Veo في مكتبة Pixo GI.",
+                    )
+                } finally {
+                    generatedFile.delete()
+                }
+            } catch (exception: Exception) {
+                val message = exception.message ?: "تعذر إنشاء الفيديو."
+                mutableVideoGenerationState.value = VideoGenerationUiState(error = message)
+                VideoExportNotifier.show(getApplication(), "فشل إنشاء الفيديو", message)
+            }
+        }
+    }
+
     fun exportTrimmedVideo() {
         val current = mutableVideoState.value
         val uri = current.selectedUri ?: return
@@ -144,15 +256,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 "يجري قص المقطع وإنشاء ملف MP4.",
             )
             try {
-                val exported = withContext(Dispatchers.IO) {
-                    videoRepository.trimAndExport(uri, current.startMs, current.endMs)
-                }
+                val exported = videoRenderer.render(
+                    source = uri,
+                    startMs = current.startMs,
+                    endMs = current.endMs,
+                    music = current.musicUri,
+                    titleText = current.titleText,
+                    resolution = current.resolution,
+                    aspectRatio = current.aspectRatio,
+                )
+                val videos = withContext(Dispatchers.IO) { videoRepository.listLibrary() }
                 VideoExportNotifier.show(
                     getApplication(),
                     "تم تصدير الفيديو",
                     "حُفظ الفيديو في المعرض بصيغة MP4.",
                 )
-                mutableVideoState.value = current.copy(exportedUri = exported)
+                mutableVideoState.value = current.copy(exportedUri = exported, library = videos)
             } catch (exception: Exception) {
                 val message = exception.message ?: "تعذر تصدير الفيديو."
                 VideoExportNotifier.show(getApplication(), "تعذر تصدير الفيديو", message)
@@ -278,12 +397,24 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
 data class VideoEditorUiState(
     val selectedUri: Uri? = null,
+    val library: List<Uri> = emptyList(),
     val durationMs: Long = 0,
     val startMs: Long = 0,
     val endMs: Long = 0,
+    val musicUri: Uri? = null,
+    val titleText: String = "",
+    val resolution: String = "720p",
+    val aspectRatio: String = "9:16",
     val isLoading: Boolean = false,
     val isExporting: Boolean = false,
     val exportedUri: Uri? = null,
+    val error: String? = null,
+)
+
+data class VideoGenerationUiState(
+    val isGenerating: Boolean = false,
+    val status: String? = null,
+    val resultUri: Uri? = null,
     val error: String? = null,
 )
 
@@ -292,6 +423,8 @@ fun HomeScreen(
     viewModel: HomeViewModel = viewModel(),
 ) {
     val context = LocalContext.current
+    val videoState by viewModel.videoState.collectAsState()
+    val videoGenerationState by viewModel.videoGenerationState.collectAsState()
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -307,10 +440,46 @@ fun HomeScreen(
             viewModel.selectVideo(uri)
         }
     }
+    val musicPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: SecurityException) {
+                // Some document providers grant access only for the current session.
+            }
+            viewModel.updateVideoLayer(
+                videoState.titleText,
+                uri,
+                videoState.resolution,
+                videoState.aspectRatio,
+            )
+        }
+    }
+    var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
-        viewModel.exportTrimmedVideo()
+        pendingNotificationAction?.invoke()
+        pendingNotificationAction = null
+    }
+    val withNotificationPermission: (() -> Unit) -> Unit = { action ->
+        if (
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingNotificationAction = action
+            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            action()
+        }
     }
     val uiState by viewModel.uiState.collectAsState()
     val aiProvider by viewModel.aiProvider.collectAsState()
@@ -319,7 +488,6 @@ fun HomeScreen(
     val aiLoading by viewModel.aiLoading.collectAsState()
     val aiError by viewModel.aiError.collectAsState()
     val generatedText by viewModel.generatedText.collectAsState()
-    val videoState by viewModel.videoState.collectAsState()
 
     Scaffold { contentPadding ->
         Box(
@@ -361,24 +529,21 @@ fun HomeScreen(
                         aiError = aiError,
                         generatedText = generatedText,
                         videoState = videoState,
+                        videoGenerationState = videoGenerationState,
                         onSaveAiConfig = viewModel::saveAiConfig,
                         onSelectAiProvider = viewModel::selectAiProvider,
                         onGenerate = viewModel::generate,
                         onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
+                        onPickMusic = { musicPicker.launch(arrayOf("audio/*")) },
+                        onSelectLibraryVideo = viewModel::selectVideo,
+                        onVideoLayerChange = viewModel::updateVideoLayer,
                         onVideoTrimChange = viewModel::updateVideoTrim,
                         onExportVideo = {
-                            if (
-                                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-                                androidx.core.content.ContextCompat.checkSelfPermission(
-                                    context,
-                                    android.Manifest.permission.POST_NOTIFICATIONS,
-                                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                            ) {
-                                notificationPermission.launch(
-                                    android.Manifest.permission.POST_NOTIFICATIONS,
-                                )
-                            } else {
-                                viewModel.exportTrimmedVideo()
+                            withNotificationPermission(viewModel::exportTrimmedVideo)
+                        },
+                        onGenerateVideo = { prompt, ratio, resolution ->
+                            withNotificationPermission {
+                                viewModel.generateVideo(prompt, ratio, resolution)
                             }
                         },
                     )
@@ -412,9 +577,72 @@ private fun HomeMessageCard(
 }
 
 @Composable
+private fun VideoGenerationCard(
+    state: VideoGenerationUiState,
+    onGenerate: (String, String, String) -> Unit,
+) {
+    var prompt by remember { mutableStateOf("") }
+    var aspectRatio by remember { mutableStateOf("16:9") }
+    var resolution by remember { mutableStateOf("720p") }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("توليد فيديو بالذكاء الاصطناعي", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "يستخدم Google Veo 3.1 عبر مفتاح Gemini المحفوظ. يتطلب حسابًا مؤهلاً وقد تُطبق رسوم استخدام من Google.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedTextField(
+                value = prompt,
+                onValueChange = { prompt = it },
+                label = { Text("وصف الفيديو المطلوب") },
+                minLines = 3,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text("نسبة الأبعاد")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("16:9", "9:16").forEach { ratio ->
+                    AssistChip(
+                        onClick = { aspectRatio = ratio },
+                        label = { Text(ratio) },
+                    )
+                }
+            }
+            Text("دقة التوليد")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("720p", "1080p").forEach { option ->
+                    AssistChip(
+                        onClick = { resolution = option },
+                        label = { Text(option) },
+                    )
+                }
+            }
+            Button(
+                onClick = { onGenerate(prompt, aspectRatio, resolution) },
+                enabled = !state.isGenerating && prompt.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (state.isGenerating) {
+                    CircularProgressIndicator(modifier = Modifier.padding(end = 8.dp))
+                }
+                Text(if (state.isGenerating) "ينشئ Veo الفيديو…" else "إنشاء فيديو")
+            }
+            state.status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+@Composable
 private fun VideoEditorCard(
     state: VideoEditorUiState,
     onPickVideo: () -> Unit,
+    onPickMusic: () -> Unit,
+    onSelectLibraryVideo: (Uri) -> Unit,
+    onLayerChange: (String, Uri?, String, String) -> Unit,
     onTrimChange: (Long, Long) -> Unit,
     onExport: () -> Unit,
 ) {
@@ -425,9 +653,22 @@ private fun VideoEditorCard(
         ) {
             Text("محرر الفيديو", style = MaterialTheme.typography.titleLarge)
             Text(
-                "استيراد ومعاينة وقص المقطع وتصديره كملف MP4. القص تقريبي إلى أقرب إطار مفتاح؛ لا توجد حاليًا طبقات نص أو موسيقى إضافية.",
+                "مكتبة مخرجات Pixo، وقص مع طبقة عنوان وموسيقى، ثم تصدير MP4 بالدقة المختارة.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (state.library.isNotEmpty()) {
+                Text("مكتبة الفيديو (${state.library.size})")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(state.library) { libraryUri ->
+                        AssistChip(
+                            onClick = { onSelectLibraryVideo(libraryUri) },
+                            label = {
+                                Text(libraryUri.lastPathSegment?.takeLast(14) ?: "فيديو محفوظ")
+                            },
+                        )
+                    }
+                }
+            }
             Button(onClick = onPickVideo, modifier = Modifier.fillMaxWidth()) {
                 Text(if (state.selectedUri == null) "استيراد فيديو" else "اختيار فيديو آخر")
             }
@@ -467,6 +708,53 @@ private fun VideoEditorCard(
                     valueRange = 0f..state.durationMs.toFloat(),
                     steps = 0,
                 )
+                OutlinedTextField(
+                    value = state.titleText,
+                    onValueChange = {
+                        onLayerChange(it, state.musicUri, state.resolution, state.aspectRatio)
+                    },
+                    label = { Text("طبقة نص على الفيديو") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(onClick = onPickMusic, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (state.musicUri == null) "إضافة طبقة موسيقى" else "تغيير الموسيقى")
+                }
+                state.musicUri?.let {
+                    Text("تم اختيار ملف موسيقى.", style = MaterialTheme.typography.bodySmall)
+                }
+                Text("دقة التصدير")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("144p", "240p", "720p", "1080p").forEach { option ->
+                        AssistChip(
+                            onClick = {
+                                onLayerChange(
+                                    state.titleText,
+                                    state.musicUri,
+                                    option,
+                                    state.aspectRatio,
+                                )
+                            },
+                            label = { Text(option) },
+                        )
+                    }
+                }
+                Text("نسبة الأبعاد")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("16:9", "9:16").forEach { option ->
+                        AssistChip(
+                            onClick = {
+                                onLayerChange(
+                                    state.titleText,
+                                    state.musicUri,
+                                    state.resolution,
+                                    option,
+                                )
+                            },
+                            label = { Text(option) },
+                        )
+                    }
+                }
                 Button(
                     onClick = onExport,
                     enabled = !state.isExporting && state.endMs > state.startMs,
@@ -509,12 +797,17 @@ private fun StudioWorkspace(
     aiError: String,
     generatedText: String,
     videoState: VideoEditorUiState,
+    videoGenerationState: VideoGenerationUiState,
     onSaveAiConfig: (AiProvider, String, String) -> Unit,
     onSelectAiProvider: (AiProvider) -> Unit,
     onGenerate: (String, String, String, String) -> Unit,
     onPickVideo: () -> Unit,
+    onPickMusic: () -> Unit,
+    onSelectLibraryVideo: (Uri) -> Unit,
+    onVideoLayerChange: (String, Uri?, String, String) -> Unit,
     onVideoTrimChange: (Long, Long) -> Unit,
     onExportVideo: () -> Unit,
+    onGenerateVideo: (String, String, String) -> Unit,
 ) {
     var editingId by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
@@ -696,9 +989,21 @@ private fun StudioWorkspace(
             }
         }
         item {
+            VideoGenerationCard(
+                state = videoGenerationState,
+                onGenerate = { videoPrompt, ratio, resolution ->
+                    onSaveAiConfig(selectedProvider, apiKey, customEndpoint)
+                    onGenerateVideo(videoPrompt, ratio, resolution)
+                },
+            )
+        }
+        item {
             VideoEditorCard(
                 state = videoState,
                 onPickVideo = onPickVideo,
+                onPickMusic = onPickMusic,
+                onSelectLibraryVideo = onSelectLibraryVideo,
+                onLayerChange = onVideoLayerChange,
                 onTrimChange = onVideoTrimChange,
                 onExport = onExportVideo,
             )

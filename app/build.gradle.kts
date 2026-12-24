@@ -13,8 +13,8 @@ android {
         applicationId = "com.aistudio.aivideocreator.vdxqtr"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
-        versionName = "5.2"
+        versionCode = 101101
+        versionName = "10.11.1"
     }
 
     buildTypes {
@@ -65,6 +65,9 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.security.crypto)
+    implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.media3.effect)
+    implementation(libs.androidx.media3.common)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
