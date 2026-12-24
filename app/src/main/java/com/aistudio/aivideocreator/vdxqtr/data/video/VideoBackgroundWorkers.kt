@@ -31,7 +31,7 @@ class VeoGenerationWorker(
         )
         val videoKey = VideoWorkerState.veoVideoKey(id.toString())
         val operationKey = VideoWorkerState.veoOperationKey(id.toString())
-        val savedVideoUri = preferences.getString(videoKey, null)?.let(Uri::parse)
+        val savedVideoUri = preferences.getString(videoKey, null)?.let { Uri.parse(it) }
         if (savedVideoUri != null) {
             val durationMs = withContext(Dispatchers.IO) {
                 VideoEditorRepository(applicationContext).durationMs(savedVideoUri)
@@ -139,14 +139,14 @@ class VideoExportWorker(
             Context.MODE_PRIVATE,
         )
         val resultKey = VideoWorkerState.exportVideoKey(id.toString())
-        val savedUri = preferences.getString(resultKey, null)?.let(Uri::parse)
+        val savedUri = preferences.getString(resultKey, null)?.let { Uri.parse(it) }
         if (savedUri != null) {
             return Result.success(workDataOf(KEY_EXPORTED_URI to savedUri.toString()))
         }
         val source = inputData.getString(KEY_SOURCE)
-            ?.let(Uri::parse)
+            ?.let { Uri.parse(it) }
             ?: return Result.failure(workDataOf(KEY_ERROR to "لم يتم تحديد فيديو للتصدير."))
-        val music = inputData.getString(KEY_MUSIC)?.let(Uri::parse)
+        val music = inputData.getString(KEY_MUSIC)?.let { Uri.parse(it) }
         return try {
             setForeground(foregroundInfo("جارٍ قص الفيديو وتصديره…"))
             val repository = VideoEditorRepository(applicationContext)

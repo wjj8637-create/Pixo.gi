@@ -327,7 +327,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         val uri = work.outputData.getString(VeoGenerationWorker.KEY_VIDEO_URI)
-                            ?.let(Uri::parse)
+                            ?.let { Uri.parse(it) }
                         val duration = work.outputData.getLong(VeoGenerationWorker.KEY_DURATION_MS, 0)
                         mutableVideoGenerationState.value = VideoGenerationUiState(
                             resultUri = uri,
@@ -368,7 +368,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         val uri = work.outputData.getString(VideoExportWorker.KEY_EXPORTED_URI)
-                            ?.let(Uri::parse)
+                            ?.let { Uri.parse(it) }
                         mutableVideoState.value = mutableVideoState.value.copy(
                             isExporting = false,
                             exportedUri = uri,

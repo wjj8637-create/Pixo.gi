@@ -91,7 +91,7 @@ async function verifyAppCheck(request) {
 function validateOperationName(name) {
   if (
     typeof name !== "string" ||
-    !/^(?:models\/[A-Za-z0-9._-]+\/)?operations\/[A-Za-z0-9_-]+$/.test(name)
+    !/^(?:models\/veo-3\.1-generate-preview\/)?operations\/[A-Za-z0-9_-]+$/.test(name)
   ) {
     throw Object.assign(new Error("Invalid generation operation."), { status: 400 });
   }
