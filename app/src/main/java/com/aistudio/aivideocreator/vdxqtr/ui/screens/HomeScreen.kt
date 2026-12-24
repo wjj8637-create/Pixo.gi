@@ -117,17 +117,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun selectVideo(uri: Uri) {
         viewModelScope.launch {
             val current = mutableVideoState.value
-            mutableVideoState.value = current.copy(
+            val loadingState = current.copy(
                 selectedUri = uri,
+                durationMs = 0,
+                startMs = 0,
+                endMs = 0,
                 isLoading = true,
                 error = null,
+                exportedUri = null,
             )
+            mutableVideoState.value = loadingState
             try {
                 val duration = withContext(Dispatchers.IO) {
                     videoRepository.durationMs(uri)
                 }
                 if (duration <= 0) throw IllegalArgumentException("مدة الفيديو غير صالحة.")
-                mutableVideoState.value = current.copy(
+                mutableVideoState.value = loadingState.copy(
                     selectedUri = uri,
                     durationMs = duration,
                     startMs = 0,
@@ -135,7 +140,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     isLoading = false,
                 )
             } catch (exception: Exception) {
-                mutableVideoState.value = current.copy(
+                mutableVideoState.value = loadingState.copy(
                     selectedUri = uri,
                     isLoading = false,
                     error = exception.message ?: "تعذر فتح الفيديو.",
