@@ -13,6 +13,8 @@ import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import com.aistudio.aivideocreator.vdxqtr.data.video.VideoEditorRepository
 import java.io.File
@@ -98,18 +100,20 @@ class LayeredVideoRenderer(
                 val transformer = Transformer.Builder(context)
                     .addListener(
                         object : Transformer.Listener {
-                            @Deprecated("Use the composition-level completion callback.")
-                            override fun onTransformationCompleted(inputMediaItem: MediaItem) {
+                            override fun onCompleted(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                            ) {
                                 if (continuation.isActive) continuation.resume(Unit)
                             }
 
-                            @Deprecated("Use the composition-level error callback.")
-                            override fun onTransformationError(
-                                inputMediaItem: MediaItem,
-                                exception: Exception,
+                            override fun onError(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                                exportException: ExportException,
                             ) {
                                 if (continuation.isActive) {
-                                    continuation.resumeWithException(exception)
+                                    continuation.resumeWithException(exportException)
                                 }
                             }
                         },
