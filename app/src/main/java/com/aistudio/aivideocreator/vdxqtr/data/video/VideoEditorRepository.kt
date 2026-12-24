@@ -60,7 +60,7 @@ class VideoEditorRepository(private val context: Context) {
                 if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                     format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
                 } else {
-                    1 shl 20
+                    8 shl 20
                 }
             }.coerceAtLeast(64 * 1024)
             val buffer = ByteBuffer.allocateDirect(bufferSize)
@@ -145,7 +145,9 @@ class VideoEditorRepository(private val context: Context) {
             val published = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
-            resolver.update(uri, published, null, null)
+            if (resolver.update(uri, published, null, null) <= 0) {
+                throw IllegalStateException("تعذر إتاحة الفيديو في المعرض.")
+            }
             return uri
         } catch (exception: Exception) {
             resolver.delete(uri, null, null)

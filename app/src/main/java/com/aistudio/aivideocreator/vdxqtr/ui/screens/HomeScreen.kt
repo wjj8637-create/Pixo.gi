@@ -51,6 +51,7 @@ import com.aistudio.aivideocreator.vdxqtr.data.ai.AiRepository
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProject
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProjectRepository
 import com.aistudio.aivideocreator.vdxqtr.data.video.VideoEditorRepository
+import com.aistudio.aivideocreator.vdxqtr.data.video.VideoExportNotifier
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -139,14 +140,26 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val uri = current.selectedUri ?: return
         viewModelScope.launch {
             mutableVideoState.value = current.copy(isExporting = true, error = null, exportedUri = null)
+            VideoExportNotifier.show(
+                getApplication(),
+                "جارٍ تصدير الفيديو",
+                "يجري قص المقطع وإنشاء ملف MP4.",
+            )
             try {
                 val exported = withContext(Dispatchers.IO) {
                     videoRepository.trimAndExport(uri, current.startMs, current.endMs)
                 }
+                VideoExportNotifier.show(
+                    getApplication(),
+                    "تم تصدير الفيديو",
+                    "حُفظ الفيديو في المعرض بصيغة MP4.",
+                )
                 mutableVideoState.value = current.copy(exportedUri = exported)
             } catch (exception: Exception) {
+                val message = exception.message ?: "تعذر تصدير الفيديو."
+                VideoExportNotifier.show(getApplication(), "تعذر تصدير الفيديو", message)
                 mutableVideoState.value = current.copy(
-                    error = exception.message ?: "تعذر تصدير الفيديو.",
+                    error = message,
                 )
             }
         }
@@ -291,6 +304,11 @@ fun HomeScreen(
             )
             viewModel.selectVideo(uri)
         }
+        val notificationPermission = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+        ) {
+            viewModel.exportTrimmedVideo()
+        }
     }
     val uiState by viewModel.uiState.collectAsState()
     val aiProvider by viewModel.aiProvider.collectAsState()
@@ -346,7 +364,21 @@ fun HomeScreen(
                         onGenerate = viewModel::generate,
                         onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
                         onVideoTrimChange = viewModel::updateVideoTrim,
-                        onExportVideo = viewModel::exportTrimmedVideo,
+                        onExportVideo = {
+                            if (
+                                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+                                androidx.core.content.ContextCompat.checkSelfPermission(
+                                    context,
+                                    android.Manifest.permission.POST_NOTIFICATIONS,
+                                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermission.launch(
+                                    android.Manifest.permission.POST_NOTIFICATIONS,
+                                )
+                            } else {
+                                viewModel.exportTrimmedVideo()
+                            }
+                        },
                     )
                 }
             }
