@@ -41,6 +41,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.Constraints
@@ -49,7 +51,6 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import androidx.work.getWorkInfosForUniqueWorkFlow
 import androidx.work.workDataOf
 import com.aistudio.aivideocreator.vdxqtr.R
 import com.aistudio.aivideocreator.vdxqtr.data.ai.AiProvider
@@ -62,7 +63,6 @@ import com.aistudio.aivideocreator.vdxqtr.data.video.VideoExportWorker
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +91,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val aiRepository = AiRepository(application)
     private val videoRepository = VideoEditorRepository(application)
     private val workManager = WorkManager.getInstance(application)
+    private val workInfoObservers =
+        mutableListOf<Pair<LiveData<List<WorkInfo>>, Observer<List<WorkInfo>>>>()
     private val mutableUiState = MutableStateFlow<HomeUiState>(HomeUiState.Loading)
     val uiState = mutableUiState.asStateFlow()
     private val mutableAiProvider = MutableStateFlow(AiProvider.GEMINI)
@@ -312,79 +314,96 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun observeBackgroundWork() {
-        viewModelScope.launch {
-            workManager.getWorkInfosForUniqueWorkFlow(VEO_WORK_NAME).collect { workInfos ->
-                val work = workInfos.firstOrNull() ?: return@collect
-                val current = mutableVideoGenerationState.value
-                when (work.state) {
-                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
-                        mutableVideoGenerationState.value = current.copy(
-                            isGenerating = true,
-                            status = work.progress.getString(VeoGenerationWorker.KEY_STATUS)
-                                ?: "ينشئ Veo الفيديو في الخلفية…",
-                            error = null,
-                        )
-                    }
-                    WorkInfo.State.SUCCEEDED -> {
-                        val uri = work.outputData.getString(VeoGenerationWorker.KEY_VIDEO_URI)
-                            ?.let { Uri.parse(it) }
-                        val duration = work.outputData.getLong(VeoGenerationWorker.KEY_DURATION_MS, 0)
-                        mutableVideoGenerationState.value = VideoGenerationUiState(
-                            resultUri = uri,
-                            status = "اكتمل الفيديو وأُضيف إلى المكتبة.",
-                        )
-                        if (uri != null) {
-                            mutableVideoState.value = mutableVideoState.value.copy(
-                                selectedUri = uri,
-                                durationMs = duration,
-                                startMs = 0,
-                                endMs = duration,
-                                library = withContext(Dispatchers.IO) {
-                                    videoRepository.listLibrary()
-                                },
-                                exportedUri = uri,
-                                error = null,
-                            )
-                        }
-                    }
-                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
-                        mutableVideoGenerationState.value = VideoGenerationUiState(
-                            error = work.outputData.getString(VeoGenerationWorker.KEY_ERROR)
-                                ?: "تعذر إنشاء الفيديو.",
-                        )
-                    }
+        observeUniqueWork(VEO_WORK_NAME) { work ->
+            viewModelScope.launch { updateVideoGenerationState(work) }
+        }
+        observeUniqueWork(EXPORT_WORK_NAME) { work ->
+            viewModelScope.launch { updateExportState(work) }
+        }
+    }
+
+    private fun observeUniqueWork(name: String, onWorkInfo: (WorkInfo) -> Unit) {
+        val liveData = workManager.getWorkInfosForUniqueWorkLiveData(name)
+        val observer = Observer<List<WorkInfo>> { workInfos ->
+            workInfos.firstOrNull()?.let(onWorkInfo)
+        }
+        liveData.observeForever(observer)
+        workInfoObservers += liveData to observer
+    }
+
+    private suspend fun updateVideoGenerationState(work: WorkInfo) {
+        val current = mutableVideoGenerationState.value
+        when (work.state) {
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+                mutableVideoGenerationState.value = current.copy(
+                    isGenerating = true,
+                    status = work.progress.getString(VeoGenerationWorker.KEY_STATUS)
+                        ?: "ينشئ Veo الفيديو في الخلفية…",
+                    error = null,
+                )
+            }
+            WorkInfo.State.SUCCEEDED -> {
+                val uri = work.outputData.getString(VeoGenerationWorker.KEY_VIDEO_URI)
+                    ?.let { Uri.parse(it) }
+                val duration = work.outputData.getLong(VeoGenerationWorker.KEY_DURATION_MS, 0)
+                mutableVideoGenerationState.value = VideoGenerationUiState(
+                    resultUri = uri,
+                    status = "اكتمل الفيديو وأُضيف إلى المكتبة.",
+                )
+                if (uri != null) {
+                    mutableVideoState.value = mutableVideoState.value.copy(
+                        selectedUri = uri,
+                        durationMs = duration,
+                        startMs = 0,
+                        endMs = duration,
+                        library = withContext(Dispatchers.IO) { videoRepository.listLibrary() },
+                        exportedUri = uri,
+                        error = null,
+                    )
                 }
             }
-        }
-        viewModelScope.launch {
-            workManager.getWorkInfosForUniqueWorkFlow(EXPORT_WORK_NAME).collect { workInfos ->
-                val work = workInfos.firstOrNull() ?: return@collect
-                when (work.state) {
-                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
-                        mutableVideoState.value = mutableVideoState.value.copy(
-                            isExporting = true,
-                            error = null,
-                        )
-                    }
-                    WorkInfo.State.SUCCEEDED -> {
-                        val uri = work.outputData.getString(VideoExportWorker.KEY_EXPORTED_URI)
-                            ?.let { Uri.parse(it) }
-                        mutableVideoState.value = mutableVideoState.value.copy(
-                            isExporting = false,
-                            exportedUri = uri,
-                            library = withContext(Dispatchers.IO) { videoRepository.listLibrary() },
-                        )
-                    }
-                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
-                        mutableVideoState.value = mutableVideoState.value.copy(
-                            isExporting = false,
-                            error = work.outputData.getString(VideoExportWorker.KEY_ERROR)
-                                ?: "تعذر تصدير الفيديو.",
-                        )
-                    }
-                }
+            WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                mutableVideoGenerationState.value = VideoGenerationUiState(
+                    error = work.outputData.getString(VeoGenerationWorker.KEY_ERROR)
+                        ?: "تعذر إنشاء الفيديو.",
+                )
             }
         }
+    }
+
+    private suspend fun updateExportState(work: WorkInfo) {
+        when (work.state) {
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+                mutableVideoState.value = mutableVideoState.value.copy(
+                    isExporting = true,
+                    error = null,
+                )
+            }
+            WorkInfo.State.SUCCEEDED -> {
+                val uri = work.outputData.getString(VideoExportWorker.KEY_EXPORTED_URI)
+                    ?.let { Uri.parse(it) }
+                mutableVideoState.value = mutableVideoState.value.copy(
+                    isExporting = false,
+                    exportedUri = uri,
+                    library = withContext(Dispatchers.IO) { videoRepository.listLibrary() },
+                )
+            }
+            WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                mutableVideoState.value = mutableVideoState.value.copy(
+                    isExporting = false,
+                    error = work.outputData.getString(VideoExportWorker.KEY_ERROR)
+                        ?: "تعذر تصدير الفيديو.",
+                )
+            }
+        }
+    }
+
+    override fun onCleared() {
+        workInfoObservers.forEach { (liveData, observer) ->
+            liveData.removeObserver(observer)
+        }
+        workInfoObservers.clear()
+        super.onCleared()
     }
 
     private fun networkConstraint() =
