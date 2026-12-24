@@ -3,6 +3,7 @@ package com.aistudio.aivideocreator.vdxqtr.data.video
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaExtractor
+import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
@@ -82,13 +83,11 @@ class VideoEditorRepository(private val context: Context) {
                 buffer.clear()
                 val size = extractor.readSampleData(buffer, 0)
                 if (size > 0) {
-                    val info = MediaMuxer.BufferInfo().apply {
-                        set(
-                            0,
-                            size,
-                            sampleTimeUs - firstSampleTimeUs,
-                            extractor.sampleFlags,
-                        )
+                    val info = MediaCodec.BufferInfo().apply {
+                        offset = 0
+                        this.size = size
+                        presentationTimeUs = sampleTimeUs - firstSampleTimeUs
+                        flags = extractor.sampleFlags
                     }
                     muxer.writeSampleData(outputTracks.getValue(sourceTrack), buffer, info)
                     writtenSamples++
