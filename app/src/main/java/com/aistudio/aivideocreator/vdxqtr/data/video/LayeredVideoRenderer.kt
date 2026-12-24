@@ -96,31 +96,33 @@ class LayeredVideoRenderer(
         }
 
         try {
-            suspendCancellableCoroutine { continuation ->
-                val transformer = Transformer.Builder(context)
-                    .addListener(
-                        object : Transformer.Listener {
-                            override fun onCompleted(
-                                composition: Composition,
-                                exportResult: ExportResult,
-                            ) {
-                                if (continuation.isActive) continuation.resume(Unit)
-                            }
-
-                            override fun onError(
-                                composition: Composition,
-                                exportResult: ExportResult,
-                                exportException: ExportException,
-                            ) {
-                                if (continuation.isActive) {
-                                    continuation.resumeWithException(exportException)
+            withContext(Dispatchers.Main.immediate) {
+                suspendCancellableCoroutine { continuation ->
+                    val transformer = Transformer.Builder(context)
+                        .addListener(
+                            object : Transformer.Listener {
+                                override fun onCompleted(
+                                    composition: Composition,
+                                    exportResult: ExportResult,
+                                ) {
+                                    if (continuation.isActive) continuation.resume(Unit)
                                 }
-                            }
-                        },
-                    )
-                    .build()
-                continuation.invokeOnCancellation { transformer.cancel() }
-                transformer.start(composition, output.absolutePath)
+
+                                override fun onError(
+                                    composition: Composition,
+                                    exportResult: ExportResult,
+                                    exportException: ExportException,
+                                ) {
+                                    if (continuation.isActive) {
+                                        continuation.resumeWithException(exportException)
+                                    }
+                                }
+                            },
+                        )
+                        .build()
+                    continuation.invokeOnCancellation { transformer.cancel() }
+                    transformer.start(composition, output.absolutePath)
+                }
             }
             return withContext(Dispatchers.IO) {
                 videoRepository.saveToLibrary(output)

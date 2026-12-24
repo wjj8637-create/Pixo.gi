@@ -43,18 +43,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.getWorkInfosForUniqueWorkFlow
+import androidx.work.workDataOf
 import com.aistudio.aivideocreator.vdxqtr.R
 import com.aistudio.aivideocreator.vdxqtr.data.ai.AiProvider
 import com.aistudio.aivideocreator.vdxqtr.data.ai.AiRepository
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProject
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProjectRepository
 import com.aistudio.aivideocreator.vdxqtr.data.video.VideoEditorRepository
-import com.aistudio.aivideocreator.vdxqtr.data.video.VideoExportNotifier
-import com.aistudio.aivideocreator.vdxqtr.data.video.LayeredVideoRenderer
-import com.aistudio.aivideocreator.vdxqtr.data.video.VeoVideoGenerator
+import com.aistudio.aivideocreator.vdxqtr.data.video.VeoGenerationWorker
+import com.aistudio.aivideocreator.vdxqtr.data.video.VideoExportWorker
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,8 +90,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = PixoProjectRepository(application)
     private val aiRepository = AiRepository(application)
     private val videoRepository = VideoEditorRepository(application)
-    private val videoRenderer = LayeredVideoRenderer(application, videoRepository)
-    private val veoVideoGenerator = VeoVideoGenerator(application)
+    private val workManager = WorkManager.getInstance(application)
     private val mutableUiState = MutableStateFlow<HomeUiState>(HomeUiState.Loading)
     val uiState = mutableUiState.asStateFlow()
     private val mutableAiProvider = MutableStateFlow(AiProvider.GEMINI)
@@ -105,6 +112,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshVideoLibrary()
+        observeBackgroundWork()
     }
 
     fun refreshVideoLibrary() {
@@ -160,6 +168,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reportVideoError(message: String) {
+        mutableVideoState.value = mutableVideoState.value.copy(error = message)
+    }
+
     fun updateVideoLayer(
         titleText: String,
         musicUri: Uri?,
@@ -167,7 +179,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         aspectRatio: String,
     ) {
         mutableVideoState.value = mutableVideoState.value.copy(
-            titleText = titleText,
+            titleText = titleText.take(MAX_TITLE_LENGTH),
             musicUri = musicUri,
             resolution = resolution,
             aspectRatio = aspectRatio,
@@ -176,115 +188,61 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun generateVideo(prompt: String, aspectRatio: String, resolution: String) {
-        if (mutableAiProvider.value != AiProvider.GEMINI) {
+        if (prompt.isBlank()) {
+            mutableVideoGenerationState.value = VideoGenerationUiState(error = "اكتب وصف الفيديو المطلوب.")
+            return
+        }
+        if (prompt.length > MAX_VEO_PROMPT_LENGTH) {
             mutableVideoGenerationState.value = VideoGenerationUiState(
-                error = "اختر Google Gemini وأدخل مفتاحه لتوليد الفيديو عبر Veo.",
+                error = "يجب ألا يتجاوز وصف الفيديو 2000 حرفاً.",
             )
             return
         }
-        val apiKey = mutableAiKey.value
-        if (apiKey.isBlank()) {
-            mutableVideoGenerationState.value = VideoGenerationUiState(
-                error = "أدخل مفتاح Gemini صالحاً قبل توليد الفيديو.",
-            )
+        if (mutableVideoGenerationState.value.isGenerating) {
             return
         }
-        viewModelScope.launch {
-            mutableVideoGenerationState.value = VideoGenerationUiState(
-                isGenerating = true,
-                status = "جارٍ إعداد طلب Veo…",
+        val request = OneTimeWorkRequestBuilder<VeoGenerationWorker>()
+            .setInputData(
+                workDataOf(
+                    VeoGenerationWorker.KEY_PROMPT to prompt.trim(),
+                    VeoGenerationWorker.KEY_ASPECT_RATIO to aspectRatio,
+                    VeoGenerationWorker.KEY_RESOLUTION to resolution,
+                ),
             )
-            VideoExportNotifier.show(
-                getApplication(),
-                "بدأ إنشاء فيديو",
-                "يجري Veo إنشاء الفيديو. قد يستغرق ذلك عدة دقائق.",
-            )
-            try {
-                val generatedFile = veoVideoGenerator.generate(
-                    apiKey = apiKey,
-                    prompt = prompt,
-                    aspectRatio = aspectRatio,
-                    resolution = if (resolution == "1080p") "1080p" else "720p",
-                    onStatus = { status ->
-                        mutableVideoGenerationState.value =
-                            mutableVideoGenerationState.value.copy(status = status)
-                    },
-                )
-                try {
-                    val generatedUri = withContext(Dispatchers.IO) {
-                        videoRepository.saveToLibrary(generatedFile)
-                    }
-                    generatedFile.delete()
-                    val duration = withContext(Dispatchers.IO) {
-                        videoRepository.durationMs(generatedUri)
-                    }
-                    val videos = withContext(Dispatchers.IO) {
-                        videoRepository.listLibrary()
-                    }
-                    mutableVideoState.value = mutableVideoState.value.copy(
-                        selectedUri = generatedUri,
-                        durationMs = duration,
-                        startMs = 0,
-                        endMs = duration,
-                        library = videos,
-                        exportedUri = generatedUri,
-                        error = null,
-                    )
-                    mutableVideoGenerationState.value = VideoGenerationUiState(
-                        resultUri = generatedUri,
-                        status = "اكتمل الفيديو وأُضيف إلى المكتبة.",
-                    )
-                    VideoExportNotifier.show(
-                        getApplication(),
-                        "اكتمل إنشاء الفيديو",
-                        "تم حفظ فيديو Veo في مكتبة Pixo GI.",
-                    )
-                } finally {
-                    generatedFile.delete()
-                }
-            } catch (exception: Exception) {
-                val message = exception.message ?: "تعذر إنشاء الفيديو."
-                mutableVideoGenerationState.value = VideoGenerationUiState(error = message)
-                VideoExportNotifier.show(getApplication(), "فشل إنشاء الفيديو", message)
-            }
-        }
+            .setConstraints(networkConstraint())
+            .addTag(VEO_WORK_NAME)
+            .build()
+        workManager.enqueueUniqueWork(VEO_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        mutableVideoGenerationState.value = VideoGenerationUiState(
+            isGenerating = true,
+            status = "أُضيف إنشاء الفيديو إلى المهام الخلفية.",
+        )
     }
 
     fun exportTrimmedVideo() {
         val current = mutableVideoState.value
         val uri = current.selectedUri ?: return
-        viewModelScope.launch {
-            mutableVideoState.value = current.copy(isExporting = true, error = null, exportedUri = null)
-            VideoExportNotifier.show(
-                getApplication(),
-                "جارٍ تصدير الفيديو",
-                "يجري قص المقطع وإنشاء ملف MP4.",
+        if (current.isExporting) return
+        val request = OneTimeWorkRequestBuilder<VideoExportWorker>()
+            .setInputData(
+                workDataOf(
+                    VideoExportWorker.KEY_SOURCE to uri.toString(),
+                    VideoExportWorker.KEY_MUSIC to current.musicUri?.toString(),
+                    VideoExportWorker.KEY_START_MS to current.startMs,
+                    VideoExportWorker.KEY_END_MS to current.endMs,
+                    VideoExportWorker.KEY_TITLE to current.titleText,
+                    VideoExportWorker.KEY_RESOLUTION to current.resolution,
+                    VideoExportWorker.KEY_ASPECT_RATIO to current.aspectRatio,
+                ),
             )
-            try {
-                val exported = videoRenderer.render(
-                    source = uri,
-                    startMs = current.startMs,
-                    endMs = current.endMs,
-                    music = current.musicUri,
-                    titleText = current.titleText,
-                    resolution = current.resolution,
-                    aspectRatio = current.aspectRatio,
-                )
-                val videos = withContext(Dispatchers.IO) { videoRepository.listLibrary() }
-                VideoExportNotifier.show(
-                    getApplication(),
-                    "تم تصدير الفيديو",
-                    "حُفظ الفيديو في المعرض بصيغة MP4.",
-                )
-                mutableVideoState.value = current.copy(exportedUri = exported, library = videos)
-            } catch (exception: Exception) {
-                val message = exception.message ?: "تعذر تصدير الفيديو."
-                VideoExportNotifier.show(getApplication(), "تعذر تصدير الفيديو", message)
-                mutableVideoState.value = current.copy(
-                    error = message,
-                )
-            }
-        }
+            .addTag(EXPORT_WORK_NAME)
+            .build()
+        workManager.enqueueUniqueWork(EXPORT_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        mutableVideoState.value = current.copy(
+            isExporting = true,
+            error = null,
+            exportedUri = null,
+        )
     }
 
     init {
@@ -351,6 +309,94 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    private fun observeBackgroundWork() {
+        viewModelScope.launch {
+            workManager.getWorkInfosForUniqueWorkFlow(VEO_WORK_NAME).collect { workInfos ->
+                val work = workInfos.firstOrNull() ?: return@collect
+                val current = mutableVideoGenerationState.value
+                when (work.state) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+                        mutableVideoGenerationState.value = current.copy(
+                            isGenerating = true,
+                            status = work.progress.getString(VeoGenerationWorker.KEY_STATUS)
+                                ?: "ينشئ Veo الفيديو في الخلفية…",
+                            error = null,
+                        )
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        val uri = work.outputData.getString(VeoGenerationWorker.KEY_VIDEO_URI)
+                            ?.let(Uri::parse)
+                        val duration = work.outputData.getLong(VeoGenerationWorker.KEY_DURATION_MS, 0)
+                        mutableVideoGenerationState.value = VideoGenerationUiState(
+                            resultUri = uri,
+                            status = "اكتمل الفيديو وأُضيف إلى المكتبة.",
+                        )
+                        if (uri != null) {
+                            mutableVideoState.value = mutableVideoState.value.copy(
+                                selectedUri = uri,
+                                durationMs = duration,
+                                startMs = 0,
+                                endMs = duration,
+                                library = withContext(Dispatchers.IO) {
+                                    videoRepository.listLibrary()
+                                },
+                                exportedUri = uri,
+                                error = null,
+                            )
+                        }
+                    }
+                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                        mutableVideoGenerationState.value = VideoGenerationUiState(
+                            error = work.outputData.getString(VeoGenerationWorker.KEY_ERROR)
+                                ?: "تعذر إنشاء الفيديو.",
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            workManager.getWorkInfosForUniqueWorkFlow(EXPORT_WORK_NAME).collect { workInfos ->
+                val work = workInfos.firstOrNull() ?: return@collect
+                when (work.state) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
+                        mutableVideoState.value = mutableVideoState.value.copy(
+                            isExporting = true,
+                            error = null,
+                        )
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        val uri = work.outputData.getString(VideoExportWorker.KEY_EXPORTED_URI)
+                            ?.let(Uri::parse)
+                        mutableVideoState.value = mutableVideoState.value.copy(
+                            isExporting = false,
+                            exportedUri = uri,
+                            library = withContext(Dispatchers.IO) { videoRepository.listLibrary() },
+                        )
+                    }
+                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
+                        mutableVideoState.value = mutableVideoState.value.copy(
+                            isExporting = false,
+                            error = work.outputData.getString(VideoExportWorker.KEY_ERROR)
+                                ?: "تعذر تصدير الفيديو.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun networkConstraint() =
+        Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+    private companion object {
+        const val VEO_WORK_NAME = "pixo_veo_generation"
+        const val EXPORT_WORK_NAME = "pixo_video_export"
+        const val MAX_VEO_PROMPT_LENGTH = 2_000
+        const val MAX_TITLE_LENGTH = 500
     }
 
     fun saveProject(
@@ -434,35 +480,27 @@ fun HomeScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            } catch (_: SecurityException) {
-                // Some document providers grant access only for the current session.
+            if (persistReadPermission(context, uri)) {
+                viewModel.selectVideo(uri)
+            } else {
+                viewModel.reportVideoError("اختر ملفاً يسمح بحفظ إذن القراءة لاستمرار التصدير بالخلفية.")
             }
-            viewModel.selectVideo(uri)
         }
     }
     val musicPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
+            if (persistReadPermission(context, uri)) {
+                viewModel.updateVideoLayer(
+                    videoState.titleText,
                     uri,
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    videoState.resolution,
+                    videoState.aspectRatio,
                 )
-            } catch (_: SecurityException) {
-                // Some document providers grant access only for the current session.
+            } else {
+                viewModel.reportVideoError("اختر ملفاً صوتياً يسمح بحفظ إذن القراءة.")
             }
-            viewModel.updateVideoLayer(
-                videoState.titleText,
-                uri,
-                videoState.resolution,
-                videoState.aspectRatio,
-            )
         }
     }
     var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -558,6 +596,17 @@ fun HomeScreen(
     }
 }
 
+private fun persistReadPermission(context: android.content.Context, uri: Uri): Boolean =
+    try {
+        context.contentResolver.takePersistableUriPermission(
+            uri,
+            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+        true
+    } catch (_: SecurityException) {
+        false
+    }
+
 @Composable
 private fun HomeMessageCard(
     title: String,
@@ -597,13 +646,13 @@ private fun VideoGenerationCard(
         ) {
             Text("توليد فيديو بالذكاء الاصطناعي", style = MaterialTheme.typography.titleLarge)
             Text(
-                "يستخدم Google Veo 3.1 عبر مفتاح Gemini المحفوظ. يتطلب حسابًا مؤهلاً وقد تُطبق رسوم استخدام من Google.",
+                "يُرسل الطلب عبر خادم Pixo آمن مع استمرار التوليد بالخلفية. قد تُطبق رسوم استخدام Veo على المشروع.",
                 style = MaterialTheme.typography.bodySmall,
             )
             OutlinedTextField(
                 value = prompt,
-                onValueChange = { prompt = it },
-                label = { Text("وصف الفيديو المطلوب") },
+                onValueChange = { prompt = it.take(2_000) },
+                label = { Text("وصف الفيديو المطلوب (حتى 2000 حرف)") },
                 minLines = 3,
                 modifier = Modifier.fillMaxWidth(),
             )

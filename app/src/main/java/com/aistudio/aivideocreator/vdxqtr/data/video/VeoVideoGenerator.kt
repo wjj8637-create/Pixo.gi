@@ -1,115 +1,118 @@
 package com.aistudio.aivideocreator.vdxqtr.data.video
 
 import android.content.Context
+import com.aistudio.aivideocreator.vdxqtr.BuildConfig
+import com.google.android.gms.tasks.Tasks
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 
 class VeoVideoGenerator(private val context: Context) {
+    private val firebaseAppCheck by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val options = FirebaseOptions.Builder()
+            .setApplicationId(BuildConfig.FIREBASE_APP_ID)
+            .setApiKey(BuildConfig.FIREBASE_API_KEY)
+            .setProjectId(BuildConfig.FIREBASE_PROJECT_ID)
+            .build()
+        val app = synchronized(FirebaseApp::class.java) {
+            FirebaseApp.getApps(context).firstOrNull { it.name == FIREBASE_APP_NAME }
+                ?: FirebaseApp.initializeApp(context, options, FIREBASE_APP_NAME)
+                ?: throw IllegalStateException("تعذر تهيئة Firebase App Check.")
+        }
+        FirebaseAppCheck.getInstance(app).also {
+            it.installAppCheckProviderFactory(PlayIntegrityAppCheckProviderFactory.getInstance())
+        }
+    }
+
     suspend fun generate(
-        apiKey: String,
         prompt: String,
         aspectRatio: String,
         resolution: String,
         onStatus: (String) -> Unit,
+        existingOperationName: String? = null,
+        onOperationCreated: (String) -> Unit = {},
     ): File {
-        require(apiKey.isNotBlank()) { "أدخل مفتاح Google Gemini أولاً." }
         require(prompt.isNotBlank()) { "اكتب وصف الفيديو المطلوب." }
+        require(prompt.length <= MAX_PROMPT_LENGTH) { "يجب ألا يتجاوز وصف الفيديو 5000 حرف." }
+        require(aspectRatio in setOf("16:9", "9:16")) { "نسبة أبعاد الفيديو غير مدعومة." }
         require(resolution in setOf("720p", "1080p")) {
             "يدعم Veo التوليد الأصلي بدقة 720p أو 1080p."
         }
-
-        val operationName = withContext(Dispatchers.IO) {
-            val parameters = JSONObject()
-                .put("aspectRatio", aspectRatio)
-                .put("resolution", resolution)
-            val body = JSONObject()
-                .put("instances", JSONArray().put(JSONObject().put("prompt", prompt.trim())))
-                .put("parameters", parameters)
-            val response = jsonRequest(
-                "$BASE_URL/models/veo-3.1-generate-preview:predictLongRunning",
-                apiKey,
-                body.toString(),
-            )
-            response.optString("name").takeIf(String::isNotBlank)
-                ?: throw IllegalStateException("لم يُرجع Gemini رقم عملية إنشاء الفيديو.")
+        val baseUrl = BuildConfig.VEO_BACKEND_URL.trim().trimEnd('/')
+        require(baseUrl.startsWith("https://") || isLocalDebugUrl(baseUrl)) {
+            "لم يتم إعداد خادم Veo آمن لهذا الإصدار."
         }
+        require(
+            BuildConfig.FIREBASE_APP_ID.isNotBlank() &&
+                BuildConfig.FIREBASE_API_KEY.isNotBlank() &&
+                BuildConfig.FIREBASE_PROJECT_ID.isNotBlank(),
+        ) { "إعداد Firebase App Check غير مكتمل لهذا الإصدار." }
 
-        onStatus("بدأ Veo إنشاء الفيديو. قد يستغرق ذلك عدة دقائق.")
+        val operationName = existingOperationName ?: withContext(Dispatchers.IO) {
+            requestJson(
+                "$baseUrl/v1/videos",
+                JSONObject()
+                    .put("prompt", prompt.trim())
+                    .put("aspectRatio", aspectRatio)
+                    .put("resolution", resolution)
+                    .toString(),
+            ).optString("name").takeIf(String::isNotBlank)
+                ?: throw IllegalStateException("لم يُرجع خادم Veo رقم عملية الإنشاء.")
+        }.also(onOperationCreated)
+
+        onStatus("بدأ Veo إنشاء الفيديو. سيستمر العمل في الخلفية.")
         while (true) {
             delay(POLL_INTERVAL_MS)
             val operation = withContext(Dispatchers.IO) {
-                jsonRequest("$BASE_URL/$operationName", apiKey)
+                requestJson("$baseUrl/v1/videos/status?name=${encode(operationName)}")
             }
             if (operation.has("error")) {
-                throw IllegalStateException(
-                    operation.optJSONObject("error")?.optString("message")
-                        ?: "فشل إنشاء الفيديو في Gemini.",
-                )
+                throw IllegalStateException(operation.optString("error", "فشل إنشاء الفيديو في Veo."))
             }
             if (operation.optBoolean("done")) {
-                val videoUrl = operation
-                    .optJSONObject("response")
-                    ?.optJSONObject("generateVideoResponse")
-                    ?.optJSONArray("generatedSamples")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("video")
-                    ?.optString("uri")
-                    ?.takeIf(String::isNotBlank)
-                    ?: throw IllegalStateException("اكتمل التوليد دون رابط فيديو.")
                 onStatus("اكتمل التوليد. جارٍ تنزيل الفيديو إلى المكتبة…")
-                return withContext(Dispatchers.IO) { downloadVideo(videoUrl, apiKey) }
+                return withContext(Dispatchers.IO) {
+                    downloadVideo("$baseUrl/v1/videos/download?name=${encode(operationName)}")
+                }
             }
             onStatus("لا يزال Veo ينشئ الفيديو…")
         }
     }
 
-    private fun jsonRequest(url: String, apiKey: String, body: String? = null): JSONObject {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = if (body == null) "GET" else "POST"
-            connectTimeout = 30_000
-            readTimeout = 0
-            setRequestProperty("x-goog-api-key", apiKey)
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-        }
+    private fun requestJson(url: String, body: String? = null): JSONObject {
+        val connection = openConnection(url, body != null)
         try {
+            connection.setRequestProperty("X-Firebase-AppCheck", appCheckToken())
             if (body != null) {
+                connection.setRequestProperty("Content-Type", "application/json")
                 connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
-            val responseCode = connection.responseCode
-            val stream = if (responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            }
-            val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (responseCode !in 200..299) {
-                throw IllegalStateException("فشل Gemini (${responseCode}): $response")
-            }
+            val response = readResponse(connection)
             return JSONObject(response)
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun downloadVideo(videoUrl: String, apiKey: String): File {
-        val connection = (URL(videoUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 30_000
-            readTimeout = 0
-            setRequestProperty("x-goog-api-key", apiKey)
-        }
+    private fun downloadVideo(url: String): File {
+        val connection = openConnection(url, false)
         val output = File.createTempFile("pixo-veo-", ".mp4", context.cacheDir)
         try {
-            if (connection.responseCode !in 200..299) {
-                throw IllegalStateException("تعذر تنزيل الفيديو من Gemini.")
+            connection.setRequestProperty("X-Firebase-AppCheck", appCheckToken())
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                val message = readError(connection)
+                throw IllegalStateException("تعذر تنزيل فيديو Veo ($responseCode): $message")
             }
             connection.inputStream.use { input ->
                 output.outputStream().use { destination -> input.copyTo(destination) }
@@ -124,8 +127,53 @@ class VeoVideoGenerator(private val context: Context) {
         }
     }
 
+    private fun openConnection(url: String, hasBody: Boolean): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = if (hasBody) "POST" else "GET"
+            connectTimeout = 30_000
+            readTimeout = if (url.contains("/download")) 0 else 60_000
+            if (hasBody) doOutput = true
+        }
+
+    private fun readResponse(connection: HttpURLConnection): String {
+        val code = connection.responseCode
+        val response = if (code in 200..299) {
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } else {
+            readError(connection)
+        }
+        if (code !in 200..299) {
+            val message = runCatching { JSONObject(response).optString("error") }
+                .getOrNull()
+                .orEmpty()
+                .ifBlank { response }
+            throw IllegalStateException("فشل طلب Veo ($code): $message")
+        }
+        return response
+    }
+
+    private fun readError(connection: HttpURLConnection): String =
+        connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+    private fun appCheckToken(): String {
+        return Tasks.await(
+            firebaseAppCheck.getAppCheckToken(false),
+            APP_CHECK_TIMEOUT_SECONDS,
+            TimeUnit.SECONDS,
+        ).token
+    }
+
+    private fun encode(value: String): String =
+        URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    private fun isLocalDebugUrl(url: String): Boolean =
+        BuildConfig.DEBUG &&
+            (url.startsWith("http://localhost:") || url.startsWith("http://10.0.2.2:"))
+
     private companion object {
-        const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+        const val FIREBASE_APP_NAME = "pixo-veo"
+        const val APP_CHECK_TIMEOUT_SECONDS = 30L
+        const val MAX_PROMPT_LENGTH = 2_000
         const val POLL_INTERVAL_MS = 10_000L
     }
 }
