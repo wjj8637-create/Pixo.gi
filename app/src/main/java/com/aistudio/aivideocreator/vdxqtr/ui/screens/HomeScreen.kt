@@ -306,11 +306,11 @@ fun HomeScreen(
             }
             viewModel.selectVideo(uri)
         }
-        val notificationPermission = rememberLauncherForActivityResult(
-            contract = ActivityResultContracts.RequestPermission(),
-        ) {
-            viewModel.exportTrimmedVideo()
-        }
+    }
+    val notificationPermission = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.exportTrimmedVideo()
     }
     val uiState by viewModel.uiState.collectAsState()
     val aiProvider by viewModel.aiProvider.collectAsState()
