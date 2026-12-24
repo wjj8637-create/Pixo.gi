@@ -1,12 +1,17 @@
 package com.aistudio.aivideocreator.vdxqtr.ui.screens
 
 import android.app.Application
+import android.net.Uri
+import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,12 +22,14 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,9 +37,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -41,10 +50,13 @@ import com.aistudio.aivideocreator.vdxqtr.data.ai.AiProvider
 import com.aistudio.aivideocreator.vdxqtr.data.ai.AiRepository
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProject
 import com.aistudio.aivideocreator.vdxqtr.data.repository.PixoProjectRepository
+import com.aistudio.aivideocreator.vdxqtr.data.video.VideoEditorRepository
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val STUDIO_SECTIONS = listOf(
     "مشاريع عامة",
@@ -68,6 +80,7 @@ sealed interface HomeUiState {
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = PixoProjectRepository(application)
     private val aiRepository = AiRepository(application)
+    private val videoRepository = VideoEditorRepository(application)
     private val mutableUiState = MutableStateFlow<HomeUiState>(HomeUiState.Loading)
     val uiState = mutableUiState.asStateFlow()
     private val mutableAiProvider = MutableStateFlow(AiProvider.GEMINI)
@@ -82,6 +95,62 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val aiLoading = mutableAiLoading.asStateFlow()
     private val mutableAiError = MutableStateFlow("")
     val aiError = mutableAiError.asStateFlow()
+    private val mutableVideoState = MutableStateFlow(VideoEditorUiState())
+    val videoState = mutableVideoState.asStateFlow()
+
+    fun selectVideo(uri: Uri) {
+        viewModelScope.launch {
+            mutableVideoState.value = VideoEditorUiState(
+                selectedUri = uri,
+                isLoading = true,
+            )
+            try {
+                val duration = withContext(Dispatchers.IO) {
+                    videoRepository.durationMs(uri)
+                }
+                if (duration <= 0) throw IllegalArgumentException("مدة الفيديو غير صالحة.")
+                mutableVideoState.value = VideoEditorUiState(
+                    selectedUri = uri,
+                    durationMs = duration,
+                    endMs = duration,
+                )
+            } catch (exception: Exception) {
+                mutableVideoState.value = VideoEditorUiState(
+                    selectedUri = uri,
+                    error = exception.message ?: "تعذر فتح الفيديو.",
+                )
+            }
+        }
+    }
+
+    fun updateVideoTrim(startMs: Long, endMs: Long) {
+        val current = mutableVideoState.value
+        if (startMs >= 0 && endMs > startMs && endMs <= current.durationMs) {
+            mutableVideoState.value = current.copy(
+                startMs = startMs,
+                endMs = endMs,
+                exportedUri = null,
+            )
+        }
+    }
+
+    fun exportTrimmedVideo() {
+        val current = mutableVideoState.value
+        val uri = current.selectedUri ?: return
+        viewModelScope.launch {
+            mutableVideoState.value = current.copy(isExporting = true, error = null, exportedUri = null)
+            try {
+                val exported = withContext(Dispatchers.IO) {
+                    videoRepository.trimAndExport(uri, current.startMs, current.endMs)
+                }
+                mutableVideoState.value = current.copy(exportedUri = exported)
+            } catch (exception: Exception) {
+                mutableVideoState.value = current.copy(
+                    error = exception.message ?: "تعذر تصدير الفيديو.",
+                )
+            }
+        }
+    }
 
     init {
         val config = aiRepository.loadConfig()
@@ -196,10 +265,33 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
+data class VideoEditorUiState(
+    val selectedUri: Uri? = null,
+    val durationMs: Long = 0,
+    val startMs: Long = 0,
+    val endMs: Long = 0,
+    val isLoading: Boolean = false,
+    val isExporting: Boolean = false,
+    val exportedUri: Uri? = null,
+    val error: String? = null,
+)
+
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel = viewModel(),
 ) {
+    val context = LocalContext.current
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+            viewModel.selectVideo(uri)
+        }
+    }
     val uiState by viewModel.uiState.collectAsState()
     val aiProvider by viewModel.aiProvider.collectAsState()
     val aiKey by viewModel.aiKey.collectAsState()
@@ -207,6 +299,7 @@ fun HomeScreen(
     val aiLoading by viewModel.aiLoading.collectAsState()
     val aiError by viewModel.aiError.collectAsState()
     val generatedText by viewModel.generatedText.collectAsState()
+    val videoState by viewModel.videoState.collectAsState()
 
     Scaffold { contentPadding ->
         Box(
@@ -247,9 +340,13 @@ fun HomeScreen(
                         aiLoading = aiLoading,
                         aiError = aiError,
                         generatedText = generatedText,
+                        videoState = videoState,
                         onSaveAiConfig = viewModel::saveAiConfig,
                         onSelectAiProvider = viewModel::selectAiProvider,
                         onGenerate = viewModel::generate,
+                        onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
+                        onVideoTrimChange = viewModel::updateVideoTrim,
+                        onExportVideo = viewModel::exportTrimmedVideo,
                     )
                 }
             }
@@ -281,6 +378,92 @@ private fun HomeMessageCard(
 }
 
 @Composable
+private fun VideoEditorCard(
+    state: VideoEditorUiState,
+    onPickVideo: () -> Unit,
+    onTrimChange: (Long, Long) -> Unit,
+    onExport: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("محرر الفيديو", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "استيراد ومعاينة وقص المقطع وتصديره كملف MP4. القص تقريبي إلى أقرب إطار مفتاح؛ لا توجد حاليًا طبقات نص أو موسيقى إضافية.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(onClick = onPickVideo, modifier = Modifier.fillMaxWidth()) {
+                Text(if (state.selectedUri == null) "استيراد فيديو" else "اختيار فيديو آخر")
+            }
+            if (state.isLoading) {
+                CircularProgressIndicator()
+            }
+            val uri = state.selectedUri
+            if (uri != null && state.durationMs > 0) {
+                val videoView = remember(uri) { mutableStateOf<VideoView?>(null) }
+                DisposableEffect(uri) {
+                    onDispose { videoView.value?.stopPlayback() }
+                }
+                AndroidView(
+                    factory = { context ->
+                        VideoView(context).also { view ->
+                            videoView.value = view
+                            view.setOnPreparedListener { player ->
+                                player.isLooping = true
+                                player.start()
+                            }
+                            view.setVideoURI(uri)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp),
+                )
+                Text(
+                    "حدّد الجزء: ${formatVideoTime(state.startMs)} — ${formatVideoTime(state.endMs)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                RangeSlider(
+                    value = state.startMs.toFloat()..state.endMs.toFloat(),
+                    onValueChange = { range ->
+                        onTrimChange(range.start.toLong(), range.endInclusive.toLong())
+                    },
+                    valueRange = 0f..state.durationMs.toFloat(),
+                    steps = 0,
+                )
+                Button(
+                    onClick = onExport,
+                    enabled = !state.isExporting && state.endMs > state.startMs,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (state.isExporting) {
+                        CircularProgressIndicator(modifier = Modifier.padding(end = 8.dp))
+                    }
+                    Text(if (state.isExporting) "جارٍ تصدير الفيديو…" else "قص وتصدير MP4")
+                }
+            }
+            state.error?.let { error ->
+                Text(error, color = MaterialTheme.colorScheme.error)
+            }
+            state.exportedUri?.let { exportedUri ->
+                Text(
+                    "تم تصدير الفيديو: $exportedUri",
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
+}
+
+private fun formatVideoTime(timeMs: Long): String {
+    val totalSeconds = timeMs.coerceAtLeast(0) / 1_000
+    return "%02d:%02d".format(totalSeconds / 60, totalSeconds % 60)
+}
+
+@Composable
 private fun StudioWorkspace(
     projects: List<PixoProject>,
     onSave: (String?, String, String, String, String, String, String) -> Boolean,
@@ -291,9 +474,13 @@ private fun StudioWorkspace(
     aiLoading: Boolean,
     aiError: String,
     generatedText: String,
+    videoState: VideoEditorUiState,
     onSaveAiConfig: (AiProvider, String, String) -> Unit,
     onSelectAiProvider: (AiProvider) -> Unit,
     onGenerate: (String, String, String, String) -> Unit,
+    onPickVideo: () -> Unit,
+    onVideoTrimChange: (Long, Long) -> Unit,
+    onExportVideo: () -> Unit,
 ) {
     var editingId by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
@@ -473,6 +660,14 @@ private fun StudioWorkspace(
                     }
                 }
             }
+        }
+        item {
+            VideoEditorCard(
+                state = videoState,
+                onPickVideo = onPickVideo,
+                onTrimChange = onVideoTrimChange,
+                onExport = onExportVideo,
+            )
         }
         item {
             Text(
